@@ -59,8 +59,8 @@ def t_STRING(t):
 # catches strings that aren't closed with ""
 def t_unterminated_string(t):
     r'"[^"\n]*'
-    print(f"Error: malformed string at line {t.lexer.lineno}")
-    sys.exit(0) # clean exit to avoid getting flagged as runtime error
+    print(f"Error: malformed string at line {t.lexer.lineno}", file=sys.stderr)
+    sys.exit(1) # clean exit to avoid getting flagged as runtime error
 
 t_PLUS = r'\+'
 t_MINUS = r'-'
@@ -88,16 +88,19 @@ t_ignore = ' \t\r'
 def t_newline(t):
     r'\n+'
     t.lexer.lineno += len(t.value)
+    global _LAST_LINENO
+    _LAST_LINENO = t.lexer.lineno
 
 def t_error(t):
-    print(f"Error: unexpected token '{t.value[0]}' at line {t.lexer.lineno}")
-    sys.exit(0)
+    print(f"Error: unexpected token '{t.value[0]}' at line {t.lexer.lineno}", file=sys.stderr)
+    sys.exit(1)
 
 # PARSER
 precedence = (
     ('nonassoc', 'EQUAL', 'NOTEQ', 'LESSTHAN', 'GREATERTHAN', 'LESSEQ', 'GREATEREQ'),
     ('left', 'PLUS', 'MINUS'),
     ('left', 'TIMES', 'DIVIDE', 'MODULO'),
+    ('right', 'UMINUS'),
 )
 
 def p_program(p):
@@ -139,7 +142,7 @@ def p_assignment(p):
     p[0] = ('assignment', p[1], p[3])
 
 def p_print_statement(p):
-    'print_statement : PRINT LPAREN expression RPAREN SEMICOLON'
+    'print_statement : PRINT LPAREN arg_list RPAREN SEMICOLON'
     p[0] = ('print', p[3])
 
 
@@ -151,8 +154,8 @@ def p_mem_annotation(p):
     
 def p_mem_annotation_error(p):
     'mem_annotation : MEM_ANNOTATION LPAREN RPAREN'
-    print(f"Error: malformed @memory annotation at line {p.lineno(1)}")
-    sys.exit(0)
+    print(f"Error: malformed @memory annotation at line {p.lineno(1)}", file=sys.stderr)
+    sys.exit(1)
 
 def p_annotated_func(p):
     'annotated_func : mem_annotation func_decl'
@@ -191,10 +194,20 @@ def p_while_statement(p):
     p[0] = ('while', p[3], p[6])
 
 def p_for_statement(p):
-    '''for_statement : FOR LPAREN LET IDENTIFIER ASSIGN expression SEMICOLON expression SEMICOLON IDENTIFIER ASSIGN expression RPAREN LBRACE statements RBRACE'''
-    init = ('declaration', p[4], p[6])
-    update = ('assignment', p[10], p[12])
-    p[0] = ('for', init, p[8], update, p[15])
+    '''for_statement : FOR LPAREN for_init SEMICOLON expression SEMICOLON for_update RPAREN LBRACE statements RBRACE'''
+    p[0] = ('for', p[3], p[5], p[7], p[10])
+
+def p_for_init_let(p):
+    'for_init : LET IDENTIFIER ASSIGN expression'
+    p[0] = ('declaration', p[2], p[4])
+
+def p_for_init_assign(p):
+    'for_init : IDENTIFIER ASSIGN expression'
+    p[0] = ('assignment', p[1], p[3])
+
+def p_for_update_assign(p):
+    'for_update : IDENTIFIER ASSIGN expression'
+    p[0] = ('assignment', p[1], p[3])
 
 def p_return_statement(p):
     '''return_statement : RETURN expression SEMICOLON
@@ -268,13 +281,24 @@ def p_expression_parentheses(p):
     'expression : LPAREN expression RPAREN'
     p[0] = p[2]
 
+def p_expression_neg(p):
+    'expression : MINUS expression %prec UMINUS'
+    p[0] = ('unary', '-', p[2])
 
 # ERROR HANDLING
 
+# ERROR HANDLING
+_LAST_LINENO = 1
+class UEdgeRuntimeError(Exception):
+    """Runtime error in a UPRM-Edge program. `msg` is user-facing."""
+    def __init__(self, msg):
+        self.msg = msg
+        super().__init__(msg)
+
 def p_error(p):
     if p is None:
-        print("Error: missing closing '}'")
-        sys.exit(0)
+        print(f"Error: unexpected end of file at line {_LAST_LINENO} " f"(missing ';' or '}}')", file=sys.stderr)
+        sys.exit(1)
     
     val = p.value
     tok_type = p.type
@@ -283,22 +307,26 @@ def p_error(p):
     if tok_type in ('PRINT', 'LET', 'IF', 'WHILE', 'FOR', 'RETURN', 'FUNC'):
         # check if it's line 1, else it's the previous line
         err_line = p.lineno - 1 if p.lineno > 1 else p.lineno
-        print(f"Error: expected ';' at line {err_line}")
+        print(f"Error: expected ';' at line {err_line}", file=sys.stderr)
     
     # 2. Missing Close Parenthesis
     elif tok_type == 'LBRACE' and val == '{':
-         print(f"Error: missing closing ')' at line {p.lineno}")
+         print(f"Error: missing closing ')' at line {p.lineno}", file=sys.stderr)
          
     # 3. Standard unexpected token
     else:
-        print(f"Error: unexpected token '{val}' at line {p.lineno}")
+        print(f"Error: unexpected token '{val}' at line {p.lineno}", file=sys.stderr)
     
-    sys.exit(0)
+    sys.exit(1)
 
+def evaluate_program(ast, ):
+    """ast is the list of statements returned by the parser.
+       Runs to completion. Raises UEdgeRuntimeError on failure."""
+    ...
 
 def main():
     if len(sys.argv) != 2:
-        print("Usage: python your_parser.py <file.uedge>")
+        print("Usage: python lexer_parser.py <file.uedge>")
         sys.exit(1)
 
     filename = sys.argv[1]
@@ -310,19 +338,25 @@ def main():
         sys.exit(1)
 
     lexer = lex.lex()
-    parser = yacc.yacc(start='program')
+    parser = yacc.yacc(start='program', debug=False, write_tables=False)
 
     try:
         lexer.lineno = 1
         result = parser.parse(source, lexer=lexer)
+        evaluate_program(result)
         
         # If parse succeeded, print success message
-        print("Parsed successfully")
+        # print("Parsed successfully")
         sys.exit(0)
+    except SystemExit:
+        raise
+    except UEdgeRuntimeError as e:
+        print(f"Error: {e.msg}", file=sys.stderr)
+        sys.exit(1)
     except Exception as e:
         # Fallback in case of unexpected internal PLY errors
-        print(f"Error: internal parse error - {e}")
-        sys.exit(0)
+        print(f"Error: internal parse error - {e}", file=sys.stderr)
+        sys.exit(1)
 
 if __name__ == '__main__':
     main()
