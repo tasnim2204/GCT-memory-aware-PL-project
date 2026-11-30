@@ -1,4 +1,9 @@
 import sys
+
+# PERSON 3: Imports for the per-call memory frame.
+from dataclasses import dataclass
+from typing import Optional
+
 sys.path.insert(0, 'ply.zip')
 import ply.lex as lex
 import ply.yacc as yacc
@@ -151,7 +156,7 @@ def p_mem_annotation(p):
                       | MEM_ANNOTATION LPAREN INTEGER RPAREN'''
     unit = p[4] if len(p) == 6 else None
     p[0] = ('mem_annotation', p[3], unit)
-    
+
 def p_mem_annotation_error(p):
     'mem_annotation : MEM_ANNOTATION LPAREN RPAREN'
     print(f"Error: malformed @memory annotation at line {p.lineno(1)}", file=sys.stderr)
@@ -297,24 +302,24 @@ def p_error(p):
     if p is None:
         print(f"Error: unexpected end of file at line {_LAST_LINENO} " f"(missing ';' or '}}')", file=sys.stderr)
         sys.exit(1)
-    
+
     val = p.value
     tok_type = p.type
-    
+
     # 1. Missing Semicolon Logic
     if tok_type in ('PRINT', 'LET', 'IF', 'WHILE', 'FOR', 'RETURN', 'FUNC'):
         # check if it's line 1, else it's the previous line
         err_line = p.lineno - 1 if p.lineno > 1 else p.lineno
         print(f"Error: expected ';' at line {err_line}", file=sys.stderr)
-    
+
     # 2. Missing Close Parenthesis
     elif tok_type == 'LBRACE' and val == '{':
          print(f"Error: missing closing ')' at line {p.lineno}", file=sys.stderr)
-         
+
     # 3. Standard unexpected token
     else:
         print(f"Error: unexpected token '{val}' at line {p.lineno}", file=sys.stderr)
-    
+
     sys.exit(1)
 
 class ReturnSignal(Exception):
@@ -322,15 +327,87 @@ class ReturnSignal(Exception):
         self.value = value
         super().__init__("return")
 
+# BEGIN PERSON 3: Function registry, call frames, and memory budgets.
+@dataclass
+class MemoryFrame:
+    function_name: str
+    limit_bytes: Optional[int]
+    used_bytes: int = 0
+
+
+class FunctionRuntime:
+    def __init__(self):
+        self.definitions = {}
+        self.frames = []
+
+    def register(self, statement):
+        limit_bytes = None
+        if statement[0] == 'annotated_func':
+            _, annotation, statement = statement
+            _, budget, unit = annotation
+            if not isinstance(unit, str) or unit.lower() != 'kb':
+                raise UEdgeRuntimeError("@memory requires a budget in kb")
+            limit_bytes = budget * 1024
+
+        _, name, parameters, body = statement
+        self.definitions[name] = (parameters, body, limit_bytes)
+
+    def call(self, name, arguments, _evaluate_program):
+        if name == 'array':
+            return self.allocate_array(*arguments)
+
+        if name not in self.definitions:
+            raise UEdgeRuntimeError(f"undefined function '{name}'")
+
+        parameters, body, limit_bytes = self.definitions[name]
+        if len(arguments) != len(parameters):
+            raise UEdgeRuntimeError(
+                f"function '{name}' expects {len(parameters)} arguments, "
+                f"got {len(arguments)}"
+            )
+
+        local_scope = dict(zip(parameters, arguments))
+        self.frames.append(MemoryFrame(name, limit_bytes))
+        try:
+            return run_function_body(body, local_scope)
+        finally:
+            self.frames.pop()
+
+    def allocate_array(self, element_type, length):
+        if type(length) is not int or length < 0:
+            raise UEdgeRuntimeError("array length must be a non-negative integer")
+
+        if self.frames:
+            frame = self.frames[-1]
+            new_total = frame.used_bytes + length * 4
+            if frame.limit_bytes is not None and new_total > frame.limit_bytes:
+                raise UEdgeRuntimeError(
+                    f"@memory budget exceeded in '{frame.function_name}': "
+                    f"{new_total} bytes requested, limit is {frame.limit_bytes} bytes"
+                )
+            frame.used_bytes = new_total
+
+        # UPRM-Edge has no array indexing. Keep type and length for the array value.
+        return (element_type, length)
+
+
 def evaluate_program(ast, call_handler=None):
-    """ast is the list of statements returned by the parser.
-       Runs to completion. Raises UEdgeRuntimeError on failure."""
-    global CALL_HANDLER
-    CALL_HANDLER = call_handler
+    """Run one program with its own function definitions and memory frames."""
+    global CALL_HANDLER, FUNCTIONS
+
+    runtime = FunctionRuntime()
+    previous_handler, previous_functions = CALL_HANDLER, FUNCTIONS
+    CALL_HANDLER = runtime.call if call_handler is None else call_handler
+    FUNCTIONS = runtime.register
 
     scope = {}
-    for stmt in ast:
-        exec_statement(stmt, scope)
+    try:
+        for statement in ast:
+            exec_statement(statement, scope)
+    finally:
+        CALL_HANDLER, FUNCTIONS = previous_handler, previous_functions
+
+# END PERSON 3
 
 CALL_HANDLER = None
 
@@ -343,9 +420,9 @@ def exec_statement(stmt, scope):
         # ('declaration', name, expression)
         _, name, expr = stmt
         scope[name] = evaluate_expression(expr, scope)
-    
+
     elif kind == 'assignment':
-        # ('assignment', name, expr)
+        # ('assignment', name, expression)
         _, name, expr = stmt
         if name not in scope:
             raise UEdgeRuntimeError(f"undefined variable '{name}'")
@@ -397,18 +474,11 @@ def exec_statement(stmt, scope):
         _, name, args = stmt
         evaluate_call(name, args, scope)
 
-    elif kind == 'func':
-        # Function declaration at top level — registration is Person 3's job.
-        # We ignore it here so a program with function declarations still runs
-        # its non-function statements. Person 3 will hook in here.
+    # BEGIN PERSON 3: Register the whole AST node, including any budget.
+    elif kind in ('func', 'annotated_func'):
         if FUNCTIONS is not None:
             FUNCTIONS(stmt)
-
-    elif kind == 'annotated_func':
-        # ('annotated_func', mem_annotation, func_decl)
-        _, _mem, func_decl = stmt
-        if FUNCTIONS is not None:
-            FUNCTIONS(func_decl)
+    # END PERSON 3
 
     else:
         raise UEdgeRuntimeError(f"unknown statement kind '{kind}'")
@@ -501,14 +571,23 @@ def evaluate_binary(op, left_expr, right_expr, scope):
 
     raise UEdgeRuntimeError(f"unknown operator '{op}'")
 
+# BEGIN PERSON 3: Send calls to the runtime and read array element types.
 def evaluate_call(name, arg_exprs, scope):
-    # Evaluate arguments in the *caller's* scope
-    args = [evaluate_expression(a, scope) for a in arg_exprs]
-
     if CALL_HANDLER is None:
         raise UEdgeRuntimeError(f"cannot call function '{name}': no handler registered")
 
+    if name == 'array':
+        if len(arg_exprs) != 2:
+            raise UEdgeRuntimeError("array expects 2 arguments: element type and length")
+        type_expr, length_expr = arg_exprs
+        if type_expr not in (('identifier', 'int'), ('identifier', 'float')):
+            raise UEdgeRuntimeError("array element type must be int or float")
+        args = [type_expr[1], evaluate_expression(length_expr, scope)]
+    else:
+        args = [evaluate_expression(arg, scope) for arg in arg_exprs]
+
     return CALL_HANDLER(name, args, evaluate_program)
+# END PERSON 3
 
 def require_number(v, where):
     if isinstance(v, bool) or not isinstance(v, (int, float)):
@@ -554,8 +633,7 @@ def run_function_body(body_statements, local_scope, call_handler=None):
     body_statements : list
         The func_decl body (list of statement tuples).
     local_scope : dict
-        Pre-populated with the function's parameters. May already contain
-        captured outer variables if the caller chooses closure semantics.
+        Pre-populated with the function's parameters.
     call_handler : callable, optional
         Pass the same handler Person 3 registered so nested calls resolve.
 
@@ -563,15 +641,20 @@ def run_function_body(body_statements, local_scope, call_handler=None):
     -------
     The value passed to `return`, or None if the body finished without one.
     """
-    global _CALL_HANDLER
+    # PERSON 3: Use the same call handler for calls inside the body.
+    global CALL_HANDLER
+    previous_handler = CALL_HANDLER
     if call_handler is not None:
-        _CALL_HANDLER = call_handler
+        CALL_HANDLER = call_handler
 
     try:
         for s in body_statements:
             exec_statement(s, local_scope)
     except ReturnSignal as ret:
         return ret.value
+    finally:
+        # PERSON 3: Restore the caller's handler when the body exits.
+        CALL_HANDLER = previous_handler
     return None
 
 def main():
@@ -594,7 +677,7 @@ def main():
         lexer.lineno = 1
         result = parser.parse(source, lexer=lexer)
         evaluate_program(result)
-        
+
         # If parse succeeded, print success message
         # print("Parsed successfully")
         sys.exit(0)
